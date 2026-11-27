@@ -10,7 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from figure_style import STYLE_DEFAULTS, export_figure
-from gas_io import SessionError, load_session, moving_mean, ohm_unit, pulse_metrics
+from gas_io import SessionError, load_session, load_session_report, moving_mean, ohm_unit, pulse_metrics
 from gas_plots import FIGURE_KINDS, Options, Series, build, enable_cjk_fallback
 from style_templates import StyleError, decode_style_template, encode_style_template
 from build_bundle import BUNDLE_FILES, create_bundle_bytes
@@ -90,3 +90,48 @@ def test_bundle_has_every_listed_file():
     root = Path(__file__).resolve().parents[1]
     assert all((root / name).is_file() for name in BUNDLE_FILES)
     assert create_bundle_bytes().startswith(b"PK")
+
+
+def test_report_lists_runs_left_out_and_version():
+    document = json.loads(synthetic_session())
+    good = document["runs"][0]
+    document["runs"] = [
+        good,
+        dict(good, name="demo", demo=True),
+        dict(good, name="short", t=good["t"][:5], y=good["y"][:5]),
+        dict(good, name="mismatch", y=good["y"][:-1]),
+        dict(good, name="no pulses", pulses=[]),
+        dict(good, name="bad pulse", pulses=[dict(good["pulses"][0], t_off=good["pulses"][0]["t_on"])] + good["pulses"][1:]),
+    ]
+    document["version"] = "gpa-1.0.0"
+    loaded = load_session_report(json.dumps(document).encode())
+    assert [r.name for r in loaded.runs] == ["synthetic", "bad pulse"]
+    assert {who for who, _ in loaded.skipped} == {"demo", "short", "mismatch", "no pulses"}
+    assert any("gpa-1.0.0" in note for note in loaded.notes)
+    assert any("bad pulse" in note and "1 pulse" in note for note in loaded.notes)
+    assert len(loaded.runs[1].pulses) == 2
+
+
+def test_qc_levels_are_carried_over():
+    document = json.loads(synthetic_session())
+    run = document["runs"][0]
+    run["qc"] = {"overall": "WARNING", "items": [{"key": "p_scorr", "name": "S_corr", "status": "WARNING", "reason": "incomplete recovery"}]}
+    run["pulses"][1]["qc"] = "WARNING"
+    loaded, = load_session(json.dumps(document).encode())
+    assert loaded.qc == "WARNING" and loaded.qc_issues == [("WARNING", "S_corr", "incomplete recovery")]
+    rows = pulse_metrics(loaded)
+    assert [r["qc_pulse"] for r in rows] == ["", "WARNING", ""] and all(r["qc_run"] == "WARNING" for r in rows)
+    # sessions written before v0.7 carry no QC: nothing is made up
+    old, = load_session(synthetic_session())
+    assert old.qc == "" and all(p.qc == "" for p in old.pulses)
+
+
+def test_values_unchanged_by_qc_fields():
+    """The per-pulse values do not depend on the QC fields (same numbers as before the change)."""
+    plain, = load_session(synthetic_session())
+    document = json.loads(synthetic_session())
+    document["runs"][0]["qc"] = {"overall": "FAIL", "items": []}
+    tagged, = load_session(json.dumps(document).encode())
+    keys = ["S_end_pct", "S_peak_pct", "baseline_shift_pct", "t50_rec_s", "unrecovered_5min", "R0", "R_end"]
+    for a, b in zip(pulse_metrics(plain), pulse_metrics(tagged)):
+        assert [a[k] for k in keys] == [b[k] for k in keys]

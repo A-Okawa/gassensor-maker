@@ -15,7 +15,7 @@ from figure_style import (
 from palettes import PALETTES, PALETTE_NAMES, DEFAULT_PALETTE, palette_colors, load_colors, color_emoji
 from i18n import LANGUAGES
 from style_templates import encode_style_template, decode_style_template, clean_settings, StyleError
-from gas_io import SessionError, load_session, pulse_metrics
+from gas_io import SessionError, load_session_report, pulse_metrics
 from gas_plots import FIGURE_KINDS, METRICS, TIME_UNITS, Options, Series, build, enable_cjk_fallback
 
 
@@ -135,7 +135,7 @@ def _open_style_template():
 
 @st.cache_data(show_spinner=False)
 def read_session(raw: bytes):
-    return load_session(raw)
+    return load_session_report(raw)
 
 
 # ===== データ =====
@@ -145,9 +145,12 @@ uploads = st.sidebar.file_uploader(
     help=ui("パルス解析アプリ（gas-pulse-analyzer.html）の「セッション保存」で書き出したファイル。複数可。",
             "Files written by 'Save session' of the pulse-analysis app (gas-pulse-analyzer.html). Several files are accepted."))
 runs = []
+_left_out = []          # (file, run, reason) and (file, "", note)
 for _upload in uploads or []:
     try:
-        for _run in read_session(_upload.getvalue()):
+        _loaded = read_session(_upload.getvalue())
+        _left_out += [(_upload.name, _who, _why) for _who, _why in _loaded.skipped] + [(_upload.name, "", _note) for _note in _loaded.notes]
+        for _run in _loaded.runs:
             _name, _n = _run.name, 2
             while any(r.name == _name for r in runs):
                 _name, _n = f"{_run.name} ({_n})", _n + 1
@@ -155,6 +158,10 @@ for _upload in uploads or []:
             runs.append(_run)
     except SessionError as _error:
         st.sidebar.error(f"{_upload.name}: " + ui("セッションを読み込めません。", "Could not read the session.") + f" {_error}")
+if _left_out:
+    with st.sidebar.expander(ui("⚠️ 読み込まなかったラン・注意 ({n})", "⚠️ Runs left out and remarks ({n})").format(n=len(_left_out)), expanded=False):
+        for _file, _who, _why in _left_out:
+            st.markdown(f"- **{_file}**" + (f" / {_who}" if _who else "") + f": {_why}")
 
 # ===== 図の種類 =====
 KIND_NAMES = {"stack": ui("抵抗値の積み上げ（生データ）", "Stacked resistance (raw data)"),
@@ -196,7 +203,9 @@ if kind in ("stack", "overlay"):
     st.sidebar.checkbox(ui("導入区間に網掛け", "Shade the exposures"), key="shade")
     st.sidebar.checkbox(ui("濃度ラベル", "Concentration labels"), key="conc_labels")
 if kind == "stack":
-    st.sidebar.checkbox(ui("応答 % のラベル", "Response % labels"), key="response_labels")
+    st.sidebar.checkbox(ui("応答 % のラベル", "Response % labels"), key="response_labels",
+                        help=ui("導入終了時の S（ドリフト補正なし）。解析アプリの主指標 S_corr とは異なります。",
+                                "S at gas off (no drift correction); not the analysis app's main value S_corr."))
 if kind != "stack":
     st.sidebar.checkbox(ui("凡例", "Legend"), key="show_legend")
 if kind in ("metric", "baseline"):
@@ -329,7 +338,8 @@ with col_runs:
             if not custom:
                 st.caption(f"{color_emoji(color)} {color}")
             n_use = st.session_state["n_pulses"] or len(run.pulses)
-            st.caption(ui("{gas} · {n} パルス（使用 {m}）", "{gas} · {n} pulses ({m} used)").format(gas=run.gas, n=len(run.pulses), m=min(n_use, len(run.pulses))))
+            st.caption(ui("{gas} · {n} パルス（使用 {m}）", "{gas} · {n} pulses ({m} used)").format(gas=run.gas, n=len(run.pulses), m=min(n_use, len(run.pulses)))
+                       + " · QC: " + (run.qc or ui("記録なし（v0.7 より前のセッション）", "not recorded (session before v0.7)")))
         series.append(Series(run, label, color, run.pulses[:n_use]))
 
 with col_graph:
@@ -361,12 +371,24 @@ with col_graph:
         st.caption(ui("太線は {s:g} s の移動平均です（表示用）。図の説明に窓幅を書いてください。",
                       "The bold line is a {s:g} s moving average (display only). State the window in the figure caption.").format(s=st.session_state["smooth_s"]))
 
+    _flagged = [s for s in series if s.run.qc in ("WARNING", "FAIL")]
+    if _flagged:
+        st.warning(ui("解析アプリの QC で WARNING／FAIL のランが含まれています。図に使う前に、解析アプリの QC Report で理由を確認してください。",
+                      "Runs with WARNING / FAIL in the analysis app's QC are included. Check the reasons in its QC Report before using the figure."))
+        with st.expander(ui("QC の内容", "QC details")):
+            for s in _flagged:
+                st.markdown(f"**{s.run.name}** — {s.run.qc}")
+                for level, item, reason in s.run.qc_issues:
+                    if level in ("WARNING", "FAIL"):
+                        st.markdown(f"- {level}: {item}" + (f" — {reason}" if reason else ""))
     rows = [row for s in series for row in pulse_metrics(s.run, s.pulses)]
     table = pd.DataFrame(rows)
     with st.expander(ui("パルスごとの値（図に使った数値）", "Values per pulse (the numbers behind the figure)")):
         st.dataframe(table.round(4), hide_index=True, **FULL_WIDTH["dataframe"])
-        st.caption(ui("R0・R_end は導入前・導入終了前の窓の中央値、最大応答は 15 点の移動中央値のピーク、ベースライン変化は初回導入前 1 min を基準にした R0 のずれです。",
-                      "R0 and R_end are window medians before gas on and gas off; the peak uses a 15-point moving median; the baseline shift is R0 against the minute before the first exposure."))
+        st.caption(ui("R0・R_end は導入前・導入終了前の窓の中央値、最大応答は 15 点の移動中央値のピーク、ベースライン変化は初回導入前 1 min を基準にした R0 のずれです。"
+                      "S_end_pct は解析アプリの S（ドリフト補正なし）で、主指標の S_corr とは異なります。t50_rec_s は 15 点の移動中央値で判定するため、解析アプリの t50_rec_s（平滑化は解析アプリの設定）と少し違うことがあります。qc_pulse・qc_run は解析アプリの QC 判定です。",
+                      "R0 and R_end are window medians before gas on and gas off; the peak uses a 15-point moving median; the baseline shift is R0 against the minute before the first exposure. "
+                      "S_end_pct is the analysis app's S (no drift correction), not its main value S_corr. t50_rec_s is judged on a 15-point moving median, so it can differ slightly from the analysis app's t50_rec_s. qc_pulse and qc_run are the QC levels of the analysis app."))
 
 st.sidebar.header(ui("💾 保存", "💾 Save"))
 _name = f"gassensor_{kind}"
